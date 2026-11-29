@@ -2,7 +2,7 @@
 import os
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-REQUIRED = ("API_ID", "API_HASH", "BOT_TOKEN", "SESSION_STRING")
+REQUIRED = ("API_ID", "API_HASH", "BOT_TOKEN")
 
 
 def load_env(path: str | None = None) -> None:
@@ -21,5 +21,12 @@ def load_env(path: str | None = None) -> None:
             os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
+def session_string() -> str:
+    return os.getenv("STRING_SESSION", "").strip() or os.getenv("SESSION_STRING", "").strip()
+
+
 def missing() -> list[str]:
-    return [k for k in REQUIRED if not os.environ.get(k, "").strip()]
+    missing = [k for k in REQUIRED if not os.getenv(k, "").strip()]
+    if not session_string():
+        missing.append("STRING_SESSION")
+    return missing

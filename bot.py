@@ -44,18 +44,20 @@ logging.getLogger('ffmpeg').setLevel(logging.WARNING)
 import sources
 from seek import parse_seek_position
 
-API_ID = int(os.environ["API_ID"])
-API_HASH = os.environ["API_HASH"]
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-SESSION = os.environ["SESSION_STRING"]  # assistant account that joins the voice chat
+API_ID = int(os.getenv("API_ID", "0"))
+API_HASH = os.getenv("API_HASH", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+SESSION = os.getenv("STRING_SESSION") or os.getenv("SESSION_STRING") or ""  # assistant account
 
-# 48 kHz stereo is what Telegram voice chats use. "medium" (36 kHz mono) is an
-# escape hatch for very small containers where encoding still crackles.
+# STUDIO is the highest profile supported by the installed py-tgcalls; older
+# builds fall back to HIGH. "medium"/"low" remain escape hatches for weak hosts.
+STUDIO = getattr(AudioQuality, "STUDIO", getattr(AudioQuality, "HIGH"))
 AUDIO_QUALITY = {
+    "studio": STUDIO,
     "high": AudioQuality.HIGH,
     "medium": AudioQuality.MEDIUM,
     "low": AudioQuality.LOW,
-}.get(os.environ.get("AUDIO_QUALITY", "high").strip().lower(), AudioQuality.HIGH)
+}.get(os.getenv("AUDIO_QUALITY", "studio").strip().lower(), STUDIO)
 
 # Every fresh bot login (auth.ImportBotAuthorization) counts toward Telegram's flood limit, and each
 # Railway deploy used to start with a brand-new in-memory session. Keep the bot session on disk
@@ -129,7 +131,7 @@ def fmt(sec: int) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-STREAM_MAX_AGE = 3000  # seconds; YouTube stream links expire after a few hours
+STREAM_MAX_AGE = 3000  # seconds; refresh Cobalt stream links before they expire
 
 
 async def reresolve(t: Track):
@@ -374,6 +376,9 @@ async def start_stream(chat_id: int, t: Track, seek_to: int | None = None):
         start += ["-ss", str(seek_to)]
     if t.ffmpeg_parameters:
         start.append(t.ffmpeg_parameters)
+    if t.url.startswith(("http://", "https://")):
+        # Keep the HTTP source alive instead of ending the track on a short dropout.
+        start.append("-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5")
     ffmpeg_parameters = " ".join(start)
     if os.environ.get("AUDIO_NORMALIZE", "1").strip().lower() in {"1", "true", "yes", "on"}:
         # Single-pass EBU R128 evens out loud/quiet uploads and prevents clipping.
