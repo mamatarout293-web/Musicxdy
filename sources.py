@@ -5,43 +5,40 @@ Configured healthy sources are searched concurrently and the first playable resu
 Each candidate is checked for relevance and unwanted alternate versions before playback. Sources
 that fail are temporarily cooled down and tried after healthy sources.
 
+YouTube metadata is searched with yt-dlp flat search only. Playable audio is
+resolved by a private Cobalt service, so no Google API key, YouTube cookies, or
+YouTube player extraction from this host is required.
+
 Env options (all optional):
+  COBALT_API_URL    Cobalt endpoint (default http://cobalt.railway.internal:9000/)
   SOURCE_ORDER      e.g. "youtube,audius,soundcloud"   (subset / tie-break preference)
   SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET  optional Spotify catalog lookup credentials
   JAMENDO_CLIENT_ID free Jamendo key (enables the "jamendo" source)
-  COOKIES_URL       URL of a Netscape/JSON cookie export; re-downloaded every COOKIES_REFRESH seconds
-  COOKIES_REFRESH   seconds between COOKIES_URL refreshes (default 21600 = 6 hours)
-  COOKIES_FILE      path to a Netscape/JSON cookie file (default: cookies.txt next to this file)
-  COOKIES_TXT / COOKIES_BASE64   optional YouTube cookies (default: cookies.txt next to this file)
-  COOKIES_FROM_BROWSER           auto-detect an existing logged-in browser profile, or set chrome[:profile],firefox,etc.
   ENABLE_YOUTUBE                  set to 0 to disable YouTube (enabled by default)
-  YOUTUBE_FIRST                   try every YouTube proxy/candidate before alternates (default 1)
+  YOUTUBE_FIRST                   try YouTube before alternates (default 1)
   YOUTUBE_FIRST_TIMEOUT           seconds reserved for YouTube before fallback (default 40)
-  YT_PROXY / YT_PROXIES           comma-separated HTTP proxies for YouTube; rotated on failure
-  YT_PROXY_COOLDOWN               seconds a failed proxy is skipped (default 300)
   RESOLVE_TIMEOUT   max seconds spent on one search (default 55)
 """
 from __future__ import annotations
 
+import asyncio
 import base64
-import hashlib
 import json
 import math
 import os
 import random
 import re
-import shutil
-import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
 from difflib import SequenceMatcher
 
 from yt_dlp import YoutubeDL
+
+import cobalt
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -557,234 +554,8 @@ def _candidate_ok(query: str, entry: dict, min_coverage: float = 0.7,
     return _coverage(_tokens(query), _tokens(f"{title} {artist}")) >= min_coverage
 
 
-# ───────────────────────── cookies ─────────────────────────
-# YouTube cookies are optional. They are only needed for videos that require a
-# signed-in account (age/region restricted). Normal songs resolve without them,
-# which is why the resolver tries cookie-less clients first: an expired export
-# must never be able to block playback.
-_COOKIE_DOMAINS = (
-    "youtube.com", "youtu.be", "youtube-nocookie.com",
-    "google.com", "googlevideo.com", "googleapis.com",
-    "gstatic.com", "ytimg.com", "googleusercontent.com",
-)
-_COOKIE_PATH = os.path.join(tempfile.gettempdir(), f"yt_cookies_{os.getpid()}.txt")
-try:
-    _COOKIE_REFRESH = float(os.environ.get("COOKIES_REFRESH", "21600") or 21600)
-except ValueError:
-    _COOKIE_REFRESH = 21600.0
-_COOKIE_LOCK = threading.Lock()
-_COOKIE_STATE: dict = {
-    "signature": None, "count": 0, "file_sig": None, "remote_at": 0.0, "source": "",
-}
-COOKIES: str | None = None
-
-
-def _is_google_cookie_domain(domain: str) -> bool:
-    d = (domain or "").lstrip(".").lower()
-    if not d:
-        return False
-    if any(d == suffix or d.endswith("." + suffix) for suffix in _COOKIE_DOMAINS):
-        return True
-    # Country domains such as google.co.in / accounts.google.co.uk
-    return bool(re.search(r"(?:^|\.)google\.[a-z]{2,3}(?:\.[a-z]{2})?$", d))
-
-
-def _netscape_cookie_rows(text: str) -> list[str]:
-    """Keep only Google/YouTube rows; a browser export also contains unrelated sites."""
-    rows = []
-    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        line = raw.lstrip("\ufeff").strip()
-        if not line:
-            continue
-        prefix = ""
-        if line.startswith("#HttpOnly_"):
-            prefix, line = "#HttpOnly_", line[len("#HttpOnly_"):]
-        elif line.startswith("#"):
-            continue
-        fields = line.split("\t")
-        if len(fields) != 7 or not _is_google_cookie_domain(fields[0]):
-            continue
-        rows.append(prefix + "\t".join(fields))
-    return rows
-
-
-def _json_cookie_rows(text: str) -> list[str]:
-    data = json.loads(text)
-    if isinstance(data, dict):
-        data = data.get("cookies") or data.get("Cookies") or []
-    if not isinstance(data, list):
-        raise ValueError("cookie JSON must be a list of cookie objects")
-    rows = []
-    for cookie in data:
-        if not isinstance(cookie, dict):
-            continue
-        domain = str(cookie.get("domain") or "")
-        name = cookie.get("name")
-        value = cookie.get("value")
-        if not name or value is None or not _is_google_cookie_domain(domain):
-            continue
-        try:
-            expires = int(float(cookie.get("expirationDate") or cookie.get("expires")
-                                or cookie.get("expiry") or 0))
-        except (TypeError, ValueError):
-            expires = 0
-        prefix = "#HttpOnly_" if cookie.get("httpOnly") or cookie.get("httponly") else ""
-        include_sub = "TRUE" if domain.startswith(".") else "FALSE"
-        secure = "TRUE" if cookie.get("secure") else "FALSE"
-        rows.append(f"{prefix}{domain}\t{include_sub}\t{cookie.get('path') or '/'}\t"
-                    f"{secure}\t{expires}\t{name}\t{value}")
-    return rows
-
-
-def _header_cookie_rows(text: str) -> list[str]:
-    """Accept a raw `Cookie: a=b; c=d` header pasted into COOKIES_TXT."""
-    rows = []
-    for part in text.split(";"):
-        if "=" not in part:
-            continue
-        name, value = part.split("=", 1)
-        name, value = name.strip(), value.strip()
-        if name:
-            rows.append(f".youtube.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}")
-    return rows
-
-
-def _cookie_row_key(row: str) -> tuple:
-    plain = row[len("#HttpOnly_"):] if row.startswith("#HttpOnly_") else row
-    fields = plain.split("\t")
-    return (fields[0].lower(), fields[2], fields[5]) if len(fields) == 7 else (row,)
-
-
-def _normalize_cookie_text(text: str) -> list[str]:
-    text = (text or "").strip().lstrip("\ufeff")
-    if not text:
-        raise ValueError("empty cookie data")
-    if text[0] in "[{":
-        rows = _json_cookie_rows(text)
-    elif "\t" in text:
-        rows = _netscape_cookie_rows(text)
-    else:
-        rows = _header_cookie_rows(text)
-    unique: dict[tuple, str] = {}
-    for row in rows:
-        unique[_cookie_row_key(row)] = row
-    if not unique:
-        raise ValueError("no Google/YouTube cookies found")
-    return list(unique.values())
-
-
-def _decode_cookie_base64(value: str) -> str:
-    cleaned = re.sub(r"\s+", "", value)
-    try:
-        raw = base64.b64decode(cleaned, validate=True)
-    except Exception:
-        raw = base64.urlsafe_b64decode(cleaned + "=" * (-len(cleaned) % 4))
-    return raw.decode("utf-8-sig")
-
-
-def _store_cookie_text(text: str, source: str) -> str:
-    global COOKIES
-    rows = _normalize_cookie_text(text)
-    content = "# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n"
-    signature = hashlib.sha256(content.encode("utf-8")).hexdigest()
-    if signature != _COOKIE_STATE["signature"]:
-        tmp = f"{_COOKIE_PATH}.tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp, _COOKIE_PATH)
-        _COOKIE_STATE.update(signature=signature, count=len(rows), source=source)
-        log(f"loaded {len(rows)} validated cookie entries from {source}")
-    COOKIES = _COOKIE_PATH
-    return COOKIES
-
-
-def _remote_cookie_text(url: str) -> str:
-    with _open(url, {"Accept": "text/plain,*/*"}, timeout=10) as response:
-        return response.read(2_000_000).decode("utf-8-sig", "replace")
-
-
-def refresh_cookies(force: bool = False) -> str | None:
-    """Load cookies from env/URL/file and hot-reload when they change.
-
-    Sources, in priority order: COOKIES_BASE64, COOKIES_TXT, COOKIES_URL
-    (re-downloaded every COOKIES_REFRESH seconds), then ./cookies.txt.
-    A bad or expired export never clears the last good cookie file.
-    """
-    global COOKIES
-    with _COOKIE_LOCK:
-        try:
-            b64 = os.environ.get("COOKIES_BASE64", "").strip()
-            if b64:
-                return _store_cookie_text(_decode_cookie_base64(b64), "COOKIES_BASE64")
-
-            txt = os.environ.get("COOKIES_TXT", "")
-            if txt.strip():
-                return _store_cookie_text(txt.replace("\\n", "\n").replace("\\t", "\t"),
-                                          "COOKIES_TXT")
-
-            url = os.environ.get("COOKIES_URL", "").strip()
-            if url:
-                if force or time.time() - _COOKIE_STATE["remote_at"] >= _COOKIE_REFRESH:
-                    _COOKIE_STATE["remote_at"] = time.time()
-                    try:
-                        return _store_cookie_text(_remote_cookie_text(url), "COOKIES_URL")
-                    except Exception as e:
-                        log("COOKIES_URL refresh failed (keeping last good cookies):", str(e)[:140])
-                if COOKIES:
-                    # Remote is the source of truth once loaded; a stale local
-                    # cookies.txt must not replace it.
-                    return COOKIES
-
-            custom_file = os.environ.get("COOKIES_FILE", "").strip()
-            src = custom_file or os.path.join(ROOT, "cookies.txt")
-            try:
-                stat = os.stat(src)
-            except OSError:
-                return COOKIES
-            file_sig = (stat.st_mtime_ns, stat.st_size)
-            if force or file_sig != _COOKIE_STATE["file_sig"]:
-                _COOKIE_STATE["file_sig"] = file_sig
-                with open(src, "r", encoding="utf-8-sig") as handle:
-                    return _store_cookie_text(handle.read(), "COOKIES_FILE" if custom_file else "cookies.txt")
-        except Exception as e:
-            log("cookies not loaded:", str(e)[:160])
-        return COOKIES
-
-
-COOKIES = refresh_cookies(force=True)
-
-
-def _browser_cookie_specs() -> list[tuple[str, str | None, None, None]]:
-    """Find existing logged-in browser profiles; this reads sessions, it cannot create logins."""
-    setting = os.environ.get("COOKIES_FROM_BROWSER", "auto").strip()
-    known = {
-        "chrome": os.path.expanduser("~/.config/google-chrome"),
-        "chromium": os.path.expanduser("~/.config/chromium"),
-        "firefox": os.path.expanduser("~/.mozilla/firefox"),
-        "edge": os.path.expanduser("~/.config/microsoft-edge"),
-        "brave": os.path.expanduser("~/.config/BraveSoftware/Brave-Browser"),
-        "opera": os.path.expanduser("~/.config/opera"),
-        "vivaldi": os.path.expanduser("~/.config/vivaldi"),
-    }
-    specs = []
-    if not setting or setting.lower() in {"0", "false", "off", "none"}:
-        return specs
-    entries = list(known) if setting.lower() == "auto" else [x.strip() for x in setting.split(",") if x.strip()]
-    for entry in entries:
-        browser, sep, profile = entry.partition(":")
-        browser = browser.lower()
-        if browser not in known:
-            log("ignoring unsupported COOKIES_FROM_BROWSER entry:", browser)
-            continue
-        if setting.lower() == "auto" and not os.path.isdir(known[browser]):
-            continue
-        specs.append((browser, profile or None, None, None))
-    return specs
-
-
-def _ydl_opts(cookies: bool = True, clients: list[str] | None = None,
-              browser: tuple[str, str | None, None, None] | None = None,
-              proxy: str | None = None) -> dict:
+# ───────────────────────── yt-dlp for alternate sources ─────────────────────────
+def _ydl_opts(proxy: str | None = None) -> dict:
     o = {
         "format": "bestaudio[acodec=opus]/bestaudio[acodec!=none]/best[acodec!=none]/best",
         "format_sort": ["abr", "asr"],
@@ -795,43 +566,12 @@ def _ydl_opts(cookies: bool = True, clients: list[str] | None = None,
         "socket_timeout": 8,
         "retries": 1,
         "extractor_retries": 1,
-        # Railway containers are IPv4-only in practice. Letting yt-dlp hand out a
-        # googlevideo URL bound to an IPv6 address makes ffmpeg start and then stall.
+        # Railway containers are IPv4-only in practice.
         "source_address": "0.0.0.0",
-        "extractor_args": {
-            "youtube": {"player_client": ["tv_embedded", "web_safari", "default"]},
-            "youtubepot-bgutilhttp": {"base_url": ["http://127.0.0.1:4416"]},
-        },
     }
-    if cookies and COOKIES:
-        o["cookiefile"] = COOKIES
-    elif browser:
-        o["cookiesfrombrowser"] = browser
     if proxy:
         o["proxy"] = proxy
-    if clients:
-        o["extractor_args"]["youtube"] = {"player_client": clients}
     return o
-
-
-@contextmanager
-def _cookie_copy(path: str):
-    """Give yt-dlp a throwaway cookie jar.
-
-    yt-dlp rewrites the file it is given. Sharing one path between concurrent
-    searches can corrupt it, and writing back can also drop cookies YouTube
-    refreshed. Each extraction therefore gets its own copy.
-    """
-    fd, tmp = tempfile.mkstemp(prefix="ytcookies-", suffix=".txt")
-    os.close(fd)
-    try:
-        shutil.copyfile(path, tmp)
-        yield tmp
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
 
 
 def _extract_entries(opts: dict, target: str) -> list[dict]:
@@ -846,10 +586,6 @@ def _extract_entries(opts: dict, target: str) -> list[dict]:
 
 
 def _ydl_entries(opts: dict, target: str) -> list[dict]:
-    cookiefile = opts.get("cookiefile")
-    if cookiefile and os.path.exists(cookiefile):
-        with _cookie_copy(cookiefile) as tmp:
-            return _extract_entries({**opts, "cookiefile": tmp}, target)
     return _extract_entries(opts, target)
 
 
@@ -891,354 +627,39 @@ def _norm(info: dict, source: str) -> dict:
 
 
 # ───────────────────────── sources ─────────────────────────
-# Tried in order until YouTube returns a playable audio format. Cookie-less
-# clients come first: an expired export must never block ordinary songs.
-YT_ATTEMPTS = [
-    {"clients": ["default"], "cookies": False},                              # best audio, no cookies
-    {"clients": ["default"], "cookies": True},                               # signed-in (age/region)
-    {"clients": ["tv", "web_safari", "mweb", "android_vr"], "cookies": False},  # PO-token provider
-    {"clients": ["tv", "web_safari", "mweb", "android_vr"], "cookies": True},   # PO token + cookies
-    {"clients": ["tv_embedded", "tv_samsung", "visionos"], "cookies": False},  # explicit high-quality clients
-    {"clients": ["tv_embedded", "tv_samsung", "visionos"], "cookies": True},
-    {"clients": ["tv_simply", "mweb", "android_vr"], "cookies": False,       # last resort (muxed, lower bitrate)
-     "low_quality": True},
-]
-
-# Remember the last client strategy that produced a high-quality stream so the
-# next song starts immediately instead of re-walking failed attempts.
-_LAST_GOOD: dict | None = None
-
-
+# Cobalt stream URLs are cached for 30 minutes to make repeats instant.
 _YT_CACHE: dict[str, tuple[float, dict]] = {}
 _YT_CACHE_TTL = 1800  # stream URLs stay valid for hours; 30 min keeps repeats instant
 
 
-def _is_bot_check(e: Exception) -> bool:
-    m = str(e).lower()
-    return "not a bot" in m or "sign in to confirm" in m
-
-
-def _is_cookie_error(e: Exception) -> bool:
-    """Errors that usually disappear when the cookie file is not sent at all."""
-    m = str(e).lower()
-    return any(token in m for token in (
-        "cookie", "login required", "requires login", "please sign in",
-        "page needs to be reloaded", "account cookies", "precondition check failed",
-    ))
-
-
-def _is_unavailable(e: Exception) -> bool:
-    """Permanent per-video errors: another client cannot fix these."""
-    m = str(e).lower()
-    return any(token in m for token in (
-        "video unavailable", "this video is not available", "private video",
-        "video has been removed", "removed by the uploader", "no longer available",
-    ))
-
-
-def _yt_attempts() -> list[dict]:
-    # Cookie attempts are pointless without a loaded cookie file; skipping them
-    # keeps a stale export from costing extra round-trips.
-    attempts = [a for a in YT_ATTEMPTS if not a.get("cookies") or COOKIES]
-    # If ordinary extraction is challenged, try importing an already-authenticated
-    # browser profile. This cannot create a Google login or bypass verification.
-    for browser_spec in _browser_cookie_specs():
-        attempts.append({"browser": browser_spec, "cookies": False})
-    if _LAST_GOOD is not None:
-        for i, a in enumerate(attempts):
-            if a == _LAST_GOOD:
-                attempts.insert(0, attempts.pop(i))
-                break
-    return attempts
-
-
-def _note_quality(attempt: dict, info: dict) -> None:
-    global _LAST_GOOD
-    if not attempt.get("low_quality"):
-        _LAST_GOOD = attempt
-    try:
-        rate = f"{float(info.get('abr')):.0f} kbps" if info.get("abr") else "bitrate unknown"
-    except (TypeError, ValueError):
-        rate = "bitrate unknown"
-    log(f"youtube stream: {info.get('format_id') or '?'} {info.get('acodec') or '?'} "
-        f"{rate} {info.get('asr') or '?'} Hz via {ProxyPool.label(info.get('proxy'))}")
-
-
-def _is_proxy_error(e: Exception) -> bool:
-    m = str(e).lower()
-    return any(token in m for token in (
-        "proxy", "tunnel", "407", "authentication required",
-        "connection reset", "connection refused", "connection aborted",
-        "timed out", "timeout", "stream not reachable", "403", "forbidden",
-        "remote end closed", "ssl", "certificate",
-    ))
-
-
-def _safe_error(e: Exception) -> str:
-    return re.sub(r"//[^/@\s]+@", "//***@", str(e))
-
-
-def _yt_extract_one(url: str, proxy: str | None) -> dict:
-    """Resolve ONE video url to a stream, trying each client strategy in turn."""
-    refresh_cookies()
-    last: Exception | None = None
-    for a in _yt_attempts():
-        allow_low = bool(a.get("low_quality"))
-        used_cookies = bool(a.get("cookies", True) and COOKIES)
-        try:
-            entries = _ydl_entries(
-                _ydl_opts(a.get("cookies", True), a.get("clients"), a.get("browser"), proxy), url
-            )
-            info = _norm(entries[0], "youtube")
-            info["proxy"] = proxy
-            info = _finish(info, allow_low_quality=allow_low)
-            _note_quality(a, info)
-            return info
-        except NotFound as e:
-            last = e
-        except Exception as e:
-            last = e
-            log("youtube attempt failed:", _safe_error(e)[:160])
-            if _is_unavailable(e):
-                break
-            if used_cookies and (_is_bot_check(e) or _is_cookie_error(e)):
-                # Same client, but without the possibly expired cookies.
-                try:
-                    entries = _ydl_entries(
-                        _ydl_opts(cookies=False, clients=a.get("clients"), proxy=proxy), url
-                    )
-                    info = _norm(entries[0], "youtube")
-                    info["proxy"] = proxy
-                    info = _finish(info, allow_low_quality=allow_low)
-                    _note_quality(a, info)
-                    return info
-                except Exception as retry_error:
-                    last = retry_error
-                    log("youtube retry without cookies failed:", _safe_error(retry_error)[:160])
-                    if _is_unavailable(retry_error):
-                        break
-    raise last or RuntimeError("youtube failed")
-
-
-def _yt_extract(url: str) -> dict:
-    """Try the configured proxy pool, cooling down each failed proxy."""
-    last: Exception | None = None
-    for proxy in PROXY_POOL.candidates():
-        try:
-            info = _yt_extract_one(url, proxy)
-            PROXY_POOL.mark_ok(proxy)
-            return info
-        except Exception as e:
-            last = e
-            if proxy and _is_proxy_error(e):
-                PROXY_POOL.mark_bad(proxy, _safe_error(e))
-                continue
-            if _is_bot_check(e) or _is_unavailable(e):
-                if _is_unavailable(e):
-                    raise
-                if proxy:
-                    continue
-                raise
-            if proxy:
-                continue
-            raise
-    if PROXY_POOL.all_bad():
-        log("all youtube proxies are cooling down; trying direct")
-    raise last or RuntimeError("youtube failed")
-
-
-def _search_entries(target: str) -> list[dict]:
-    """Flat search first (fast, no player request), then once with cookies if blocked."""
-    last: Exception | None = None
-    for proxy in PROXY_POOL.candidates():
-        opts = _ydl_opts(cookies=False, proxy=proxy)
-        opts["extract_flat"] = True
-        try:
-            return _ydl_entries(opts, target)
-        except Exception as e:
-            last = e
-            if proxy and _is_proxy_error(e):
-                PROXY_POOL.mark_bad(proxy, _safe_error(e))
-                continue
-            if not COOKIES:
-                if proxy:
-                    continue
-                raise
-            log("youtube search failed without cookies, retrying with cookies:",
-                _safe_error(e)[:120])
-            retry = _ydl_opts(cookies=True, proxy=proxy)
-            retry["extract_flat"] = True
-            try:
-                return _ydl_entries(retry, target)
-            except Exception as retry_error:
-                last = retry_error
-                if proxy and _is_proxy_error(retry_error):
-                    PROXY_POOL.mark_bad(proxy, _safe_error(retry_error))
-                    continue
-                if proxy:
-                    continue
-                raise
-    raise last or RuntimeError("youtube search failed")
-
-
-_OEMBED_CACHE: dict[str, str] = {}
-_OEMBED_LOCK = threading.Lock()
-
-
-def _oembed_author(vid: str) -> str:
-    """Channel name for a video id, without a player request."""
-    if not vid:
-        return ""
-    with _OEMBED_LOCK:
-        if vid in _OEMBED_CACHE:
-            return _OEMBED_CACHE[vid]
-    author = ""
-    url = ("https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v="
-           f"{urllib.parse.quote(vid)}&format=json")
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
-            author = (data.get("author_name") or "").strip()
-    except Exception:
-        author = ""
-    with _OEMBED_LOCK:
-        _OEMBED_CACHE[vid] = author
-    return author
-
-
-def _enrich_channels(entries: list[dict]) -> None:
-    """Flat search sometimes drops the channel; fill it so official detection still works."""
-    missing = [
-        e for e in entries
-        if e.get("id") and not (e.get("channel") or e.get("uploader") or e.get("artist"))
-    ][:20]
-    if not missing:
-        return
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        authors = list(pool.map(_oembed_author, [e["id"] for e in missing]))
-    for e, author in zip(missing, authors):
-        if author:
-            e["channel"] = author
-
-
 def _youtube(target: str, fresh: bool = False) -> dict:
+    """Resolve a YouTube query/link through Cobalt.
+
+    yt-dlp is used for flat search only. Cobalt (a private Railway service)
+    resolves the playable audio URL, so the bot never requests YouTube player
+    streams from Railway's IP and never needs YouTube cookies.
+    """
     cached = None if fresh else _YT_CACHE.get(target)
     if cached and time.time() - cached[0] < _YT_CACHE_TTL:
-        cached_proxy = cached[1].get("proxy")
-        if not (cached_proxy and PROXY_POOL.is_bad(cached_proxy)):
-            return cached[1]
-    refresh_cookies()
-    if not COOKIES and not _browser_cookie_specs():
-        log("no YouTube cookies loaded; using cookie-less clients "
-            "(set COOKIES_URL/COOKIES_BASE64/COOKIES_TXT only for age-restricted videos)")
-    m = re.match(r"ytsearch\d*:(.*)", target, re.I)
-    if not m:
-        # Direct user-provided YouTube links are resolved as requested.
-        info = _yt_extract(target)
-        _YT_CACHE[target] = (time.time(), info)
-        return info
+        return cached[1]
 
-    # Search is a cheap flat listing: it needs no player request, so it is fast.
-    # The official-biased search runs in parallel with the plain one, so it does not
-    # add latency. Only the chosen candidates go through full stream extraction.
-    search_query = m.group(1).strip()
+    try:
+        info = asyncio.run(cobalt.resolve(target))
+    except Exception as e:
+        raise RuntimeError(f"youtube/cobalt: {str(e)[:180]}") from e
 
-    def channel_of(e):
-        return e.get("channel") or e.get("uploader") or e.get("artist") or ""
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        plain_future = pool.submit(_search_entries, target)
-        official_future = None
-        if "official" not in search_query.lower():
-            official_future = pool.submit(
-                _search_entries, f"ytsearch10:{search_query} official audio"
-            )
-        entries = plain_future.result()
-        if official_future is not None:
-            try:
-                extra = official_future.result()
-            except Exception as e:
-                log("official search failed:", str(e)[:100])
-            else:
-                seen = {e.get("id") for e in entries if e.get("id")}
-                entries += [e for e in extra if e.get("id") not in seen]
-
-    _enrich_channels(entries)
-    for i, e in enumerate(entries):
-        e["_rank"] = i
-
-    def score(e):
-        return _match_score(
-            search_query, e.get("title", ""), channel_of(e),
-            e.get("duration") or 0, bool(e.get("channel_is_verified")),
-            e.get("view_count") or 0,
-        ) + max(0.0, 3.0 - (e.get("_rank") or 0) * 0.2)
-
-    def is_official(e):
-        return _is_official(
-            e.get("title", ""), channel_of(e), search_query,
-            bool(e.get("channel_is_verified")), e.get("view_count") or 0,
-        )
-
-    ranked = sorted(entries, key=score, reverse=True)
-    official_candidates = []
-    for e in ranked:
-        if not is_official(e):
-            continue
-        if _candidate_ok(search_query, e, 0.7):
-            official_candidates.append(e)
-            continue
-        # A Latin query ("tumi robe nirobe") cannot match a Bengali title. Trust
-        # YouTube relevance for a known label only near the top of the results.
-        if (_candidate_basic_ok(search_query, e)
-                and _script_mismatch(search_query, e.get("title", ""))
-                and _LABEL_CHANNEL.search(channel_of(e))
-                and (e.get("_rank") or 99) < 5):
-            official_candidates.append(e)
-    # Lyrics uploads usually reuse the official audio; never fall back to arbitrary covers.
-    lyrics_candidates = [
-        e for e in ranked
-        if _VARIANT_SOFT.search(e.get("title", "") or "")
-        and _candidate_ok(search_query, e, 0.5, allow_soft=True)
-    ]
-    candidates: list[dict] = []
-    for e in official_candidates[:4] + lyrics_candidates[:2]:
-        if e not in candidates:
-            candidates.append(e)
-    if not candidates:
-        raise NotFound("youtube: no official upload found")
-    if not official_candidates:
-        log("youtube: no official upload found, trying lyrics uploads")
-    last: Exception | None = None
-    for e in candidates:
-        vid = e.get("id")
-        url = e.get("webpage_url") or (f"https://www.youtube.com/watch?v={vid}" if vid else e.get("url"))
-        try:
-            info = _yt_extract(url)
-        except Exception as err:
-            last = err
-            if _is_bot_check(err):
-                raise  # same block applies to every candidate; fail fast
-            continue
-        chosen_official = is_official(e)
-        info["official"] = chosen_official
-        if chosen_official:
-            info["thumbnails"] = _thumb_candidates(e, "youtube")
-        elif official_candidates:
-            # Lyrics fallback: keep the official song's artwork, not the lyrics channel's.
-            info["thumbnails"] = _thumb_candidates(official_candidates[0], "youtube")
-        else:
-            info["thumbnails"] = []
-        log("youtube pick:", f"{e.get('title', '')[:70]} | {channel_of(e)} | {e.get('view_count') or 0} views | official={chosen_official}")
-        _YT_CACHE[target] = (time.time(), info)
-        return info
-    raise last or NotFound("youtube: no playable result")
+    info["source"] = "youtube"
+    info["proxy"] = ""
+    info["headers"] = info.get("headers") or {}
+    info = _finish(info)
+    _YT_CACHE[target] = (time.time(), info)
+    log("youtube/cobalt pick:", f"{info.get('title', '')[:70]} | {info.get('duration') or 0}s")
+    return info
 
 
 def _soundcloud(q: str) -> dict:
     last: Exception | None = None
-    entries = _ydl_entries(_ydl_opts(cookies=False), f"scsearch10:{q}")
+    entries = _ydl_entries(_ydl_opts(), f"scsearch10:{q}")
     candidates = sorted(entries, key=lambda e: _match_score(
         q, e.get("title", ""), e.get("artist") or e.get("uploader", "")), reverse=True)
     for e in candidates:
@@ -1315,7 +736,7 @@ def _audius(q: str) -> dict:
 
 
 def _jamendo(q: str) -> dict:
-    cid = os.environ["JAMENDO_CLIENT_ID"]
+    cid = os.getenv("JAMENDO_CLIENT_ID", "")
     d = get_json("https://api.jamendo.com/v3.0/tracks/?client_id=%s&format=json&limit=5&audioformat=mp32&search=%s"
                  % (cid, urllib.parse.quote(q)))
     for t in d.get("results", []):
@@ -1332,8 +753,8 @@ _spotify_token_cache = {"token": "", "expires": 0.0}
 
 def _spotify_catalog_query(q: str) -> str:
     """Use Spotify Web API for canonical title/artist matching only, never for audio streams."""
-    client_id = os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
-    client_secret = os.environ.get("SPOTIFY_CLIENT_SECRET", "").strip()
+    client_id = os.getenv("SPOTIFY_CLIENT_ID", "").strip()
+    client_secret = os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
     if not client_id or not client_secret:
         return q
 
@@ -1412,7 +833,7 @@ def _build() -> list[Source]:
     # Spotify is used only to identify the canonical track; it does not provide audio streams.
     youtube_enabled = os.environ.get("ENABLE_YOUTUBE", "1").strip().lower() in {"1", "true", "yes", "on"}
     if youtube_enabled:
-        s.append(Source("youtube", lambda q: _youtube(f"ytsearch15:{q}")))
+        s.append(Source("youtube", lambda q: _youtube(f"ytsearch1:{q}")))
     # Alternate user uploads are disabled by default: they often return covers,
     # edits, or low-quality copies. Enable only as an explicit last-resort choice.
     if os.environ.get("ENABLE_ALTERNATE_SOURCES", "").strip().lower() in {"1", "true", "yes", "on"}:
@@ -1484,7 +905,7 @@ def _title_hint(url: str) -> str | None:
 def _direct(url: str, kind: str) -> dict:
     if kind == "youtube":
         return _youtube(url)
-    entries = _ydl_entries(_ydl_opts(cookies=False), url)
+    entries = _ydl_entries(_ydl_opts(), url)
     return _finish(_norm(entries[0], kind), allow_low_quality=True)
 
 
